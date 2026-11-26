@@ -10,7 +10,7 @@ metadata:
     "helm.sh/hook": post-install,pre-upgrade
     # Deletes the old Job before a new run. The last Job stays, so its logs stay readable.
     "helm.sh/hook-delete-policy": before-hook-creation
-  spec:
+spec:
   backoffLimit: 4
   template:
     metadata:
@@ -29,8 +29,8 @@ metadata:
           command: ["php", "artisan", "migrate", "--force"]
           envFrom:
             - configMapRef:
-                name: {{ .Release.name }}
+                name: {{ .Release.Name }}
             - secretRef:
-                name: {{ .Values.secret.name}}
+                name: {{ .Values.secret.name }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}

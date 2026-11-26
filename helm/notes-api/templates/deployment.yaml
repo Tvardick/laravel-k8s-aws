@@ -36,9 +36,9 @@ spec:
             {{- toYaml .Values.resources | nindent 12 }}
           envFrom:
             - configMapRef:
-                name: {{ .Release.name }}
+                name: {{ .Release.Name }}
             - secretRef:
-                name: {{ .Values.secret.name}}
+                name: {{ .Values.secret.name }}
           # Wait until Traefik and kube-proxy remove the pod from endpoints, then stop.
           lifecycle:
             preStop:
