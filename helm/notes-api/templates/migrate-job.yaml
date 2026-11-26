@@ -1,0 +1,36 @@
+# First install: runs after all objects exist (the Job needs the ConfigMap, Secret and DB).
+# Upgrade: runs before the Deployment changes, so new code meets the new schema.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ .Release.Name }}-migrate
+  labels:
+    {{- include "notes-api.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/hook": post-install,pre-upgrade
+    # Deletes the old Job before a new run. The last Job stays, so its logs stay readable.
+    "helm.sh/hook-delete-policy": before-hook-creation
+  spec:
+  backoffLimit: 4
+  template:
+    metadata:
+      labels:
+        app: {{ .Release.Name }}-migrate
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 33
+        runAsGroup: 33
+      containers:
+        - name: migrate
+          image: {{ include "notes-api.image" .}}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["php", "artisan", "migrate", "--force"]
+          envFrom:
+            - configMapRef:
+                name: {{ .Release.name }}
+            - secretRef:
+                name: {{ .Values.secret.name}}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
