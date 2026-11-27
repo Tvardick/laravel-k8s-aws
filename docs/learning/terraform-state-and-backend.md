@@ -164,5 +164,6 @@ flowchart TD
 4. Два процеси одночасно виконують `apply` у `base/`. Що їх зупиняє?
 
 Related:
+- [Terraform: блокування state в S3](terraform-state-locking.md)
 - [Terraform: як provider під'єднується до AWS](terraform-aws-provider-auth.md)
 - [Terraform init, lockfile and plan](terraform-init-lockfile-plan.md)
