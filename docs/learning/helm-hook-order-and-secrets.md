@@ -36,6 +36,42 @@ Hook Job стартує **до** кроку 3. Тому він читає ста
 Деталь: сам маніфест Job Helm рендерить з **нових** values. Старими лишаються тільки
 об'єкти, на які Job посилається через `envFrom`.
 
+### Чому `post-install,pre-upgrade`, а не `pre-install`
+
+`pre` у `pre-upgrade` означає «до оновлення Deployment». Це не означає «до отримання
+нового коду». Маніфест Job рендериться з нових values, тому Job запускає **новий** image з
+новими файлами міграцій.
+
+| Що | Під час `helm upgrade` |
+|---|---|
+| Маніфест Job, `image.tag` | нові (рендер з нових values) |
+| Файли міграцій | нові (лежать в image) |
+| ConfigMap, Secret у кластері | старі (Helm оновлює їх після hook) |
+| Pods API | старі (Deployment ще не змінився) |
+
+```mermaid
+flowchart TB
+    subgraph install["helm install, перший раз"]
+        I1["ConfigMap, Secret, StatefulSet postgres, Deployment"] --> I2["post-install: Job migrate<br/>усе вже існує"]
+    end
+    subgraph upgrade["helm upgrade, новий image.tag"]
+        U1["pre-upgrade: Job з НОВИМ image<br/>migrate, ConfigMap та Secret старі"] --> U2["Helm оновлює ConfigMap, Secret, Deployment"]
+        U2 --> U3["нові pods API стартують<br/>схема вже готова"]
+    end
+```
+
+- **Чому не `pre-install`.** На першому встановленні Job стартує до ConfigMap, Secret та
+  PostgreSQL. Перевірено в Task 2: pod мав `CreateContainerConfigError` і
+  `configmap "notes-api" not found`, а `helm install` завершився за timeout.
+- **Чому не `post-upgrade`.** Нові pods стартували б до міграції. Код читає нову
+  колонку, якої ще немає, і повертає 500.
+- **Бонус `pre-upgrade`.** Якщо міграція впала, upgrade зупиняється. Deployment не
+  змінюється, і старі pods далі обслуговують трафік.
+
+> [!WARNING]
+> Пишіть міграції сумісними назад. Під час rolling update старі pods працюють з новою
+> схемою.
+
 ### Drill: неправильний пароль БД
 
 Команда змінює тільки `secret.dbPassword`. Тег image лишається `local`:
@@ -90,14 +126,64 @@ hash, hash стоїть у шаблоні pod, отже шаблон Deployment 
 | Що змінилось у кластері | Тільки Job | Secret уже має `WRONG` |
 | Ризик після помилки | Немає | Перезапуск старого pod ламає API |
 
+### Expand/contract: перейменування колонки
+
+Задача: перейменувати `title` на `name`. Одна міграція з rename ламає старі pods: вони
+ще читають `title`, а цієї колонки вже немає.
+
+Дві міграції в **одному** релізі не допомагають. `pre-upgrade` Job запускає обидві одна
+за одною, тому `drop title` виконується, поки старі pods ще працюють.
+
+Безпечно: дві міграції в **двох** релізах.
+
+```mermaid
+flowchart LR
+    subgraph N["Реліз N, expand"]
+        N1["міграція: add name,<br/>copy title to name"] --> N2["код: читає name,<br/>пише в name та title"]
+    end
+    subgraph N1R["Реліз N+1, contract"]
+        C1["міграція: copy ще раз,<br/>потім drop title"] --> C2["код: тільки name"]
+    end
+    N --> N1R
+```
+
+- Copy в міграції виконується один раз. Під час rolling update старі pods далі пишуть
+  нові записи тільки в `title`. Тому в релізі N+1 повторіть копіювання перед drop:
+  `UPDATE notes SET name = title WHERE name IS NULL`.
+- Альтернатива: код релізу N читає `name`, а якщо `name` порожній, читає `title`.
+- У релізі N+1 старі pods (код релізу N) вже не читають `title`. Drop їх не ламає.
+
 ### Якщо міграції потрібне нове значення
 
-1. **Два деплої (рекомендовано).** Перший upgrade додає значення в ConfigMap або Secret.
-   Другий додає міграцію. Та сама ідея, що й expand/contract для схеми БД.
-2. **Значення прямо в маніфесті Job** (`env: value: {{ .Values.x }}`). Працює, бо маніфест
-   рендериться з нових values. Тільки для несекретних значень.
-3. **Окремий Secret як hook з `helm.sh/hook-weight: "-5"`.** Helm створює hooks у порядку
-   ваги. Мінус: hook-об'єкти не входять у release, rollback їх не повертає.
+Якщо ключ **додали** в цьому релізі, у старому ConfigMap його немає взагалі. Міграція
+отримує не старе значення, а відсутню змінну: `env('X')` повертає `null` або default.
+
+| Варіант | Коли використати | Мінус |
+|---|---|---|
+| `env:` прямо в маніфесті Job | Несекретне значення, потрібне тільки міграції | Тільки для несекретних значень |
+| Два релізи: спочатку ключ, потім міграція | Значення потрібне також API, або це секрет | Два деплої на одну зміну |
+| Default у коді: `env('X', 500)` | Як страховка | Значення з values не працює на першому upgrade |
+| ConfigMap або Secret як hook з `hook-weight` | Не рекомендовано | Hook не входить у release: rollback та uninstall його не відстежують |
+
+Варіант `env:` працює, бо маніфест Job рендериться з нових values. Якщо `env` та `envFrom`
+мають той самий ключ, `env` має пріоритет.
+
+```yaml
+          envFrom:
+            - configMapRef:
+                name: {{ .Release.Name }}
+          env:
+            # Rendered from the new values, so a pre-upgrade hook sees it.
+            - name: MIGRATION_BATCH_SIZE
+              value: {{ .Values.migrations.batchSize | quote }}
+```
+
+> [!WARNING]
+> Не кладіть секрет у `value:` маніфесту Job. Значення видно в `helm get manifest`,
+> у release Secret та в `kubectl get job -o yaml`.
+
+`secretKeyRef` для нового секрету теж не допоможе. Він посилається на Secret у кластері,
+а той ще старий. Для нового секрету використайте два релізи.
 
 ArgoCD (день 7) має схожу проблему з PreSync hook. Там порядок задають sync waves.
 
@@ -106,21 +192,35 @@ ArgoCD (день 7) має схожу проблему з PreSync hook. Там �
 - Day 5, Task 2, Step 2 (ціна `pre-upgrade`) та Task 4, Step 5:
   [plan](../plans/2026-11-05-day-05-helm-and-terraform-bootstrap.md)
 - Annotations checksum: `helm/notes-api/templates/deployment.yaml`
+- Hook annotation: `helm/notes-api/templates/migrate-job.yaml`. Job та Deployment беруть
+  image з того самого helper `notes-api.image`.
+- Рішення «коли запускати міграції»: таблиця «Рішення» в плані дня 5.
 
 ## Interview answer
 
-> A pre-upgrade migration Job reads the ConfigMap and Secret that are already in the
-> cluster, because Helm updates them after the hook. Containers read env from a Secret
-> only at start. So a wrong password passes the migration hook, and the readiness probe of
-> the new pod stops the rolling update. If a migration needs a new value, I ship it in two
-> releases: first the config change, then the migration.
+> On first install, a `pre-install` hook runs before any chart objects exist, so the
+> migration Job fails: there is no ConfigMap, no Secret and no database yet. That is why
+> first install uses `post-install`. On upgrade, the Job is rendered from the new values,
+> so it runs the new image with the new migrations. It runs before the Deployment changes,
+> so new pods start against a migrated schema, and a failed migration stops the upgrade
+> while old pods keep serving.
+
+> The cost is that the hook reads the ConfigMap and Secret that are already in the
+> cluster, because Helm updates them after the hook. Migrations must also stay
+> backward-compatible, so I rename a column in two releases: expand, then contract. If a
+> migration needs a new non-secret value, I set it as `env` in the Job manifest.
+> Otherwise I ship the config first and the migration in the next release.
 
 ## Check yourself
 
 1. Чому Job отримав правильний пароль, а новий pod API — `WRONG`?
 2. Чому старі pods API продовжують працювати після зміни Secret?
 3. Що станеться без annotation `checksum/secret`?
-4. Новій міграції потрібна нова змінна з ConfigMap. Як це задеплоїти безпечно?
+4. Новий реліз додає ключ `MIGRATION_BATCH_SIZE` у ConfigMap, і міграція його читає. Що
+   побачить міграція? (Не «старе значення»: ключа ще немає взагалі.)
+5. Обидві міграції expand/contract лежать в одному релізі. Чому старі pods все одно
+   повертають 500?
+6. Чому `pre-upgrade` Job має нові файли міграцій, якщо стартує «до upgrade»?
 
 Related:
 - [Helm release, revision, rollback](helm-release-revision-rollback.md)
