@@ -1,0 +1,9 @@
+# kind cluster: local image, PostgreSQL in the chart.
+image:
+  tag: local
+
+ingress:
+  host: notes.localhost
+
+postgres:
+  enabled: true

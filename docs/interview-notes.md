@@ -191,10 +191,49 @@ A. IAM Policy — це JSON-документ, який описує дозвол
     2. kubectl logs --previous: знайдіть причину в логах.
    Яка різниця між Memory request та memory limit? Request виставляє значення того скільки пам'яті зарезервовано для цього процесу, а limit це максимальна позначка після чого процес буде вбито. 
 
-
 Чим відрізняються probes liveness vs readiness?
 Liveness відповідає на питання, чи процес живий і не завис. Якщо probe не пройшов, kubelet
 перезапускає контейнер. Liveness не залежить від бази даних, зовнішніх сервісів чи кешу.
 Readiness перевіряє залежності, наприклад базу даних. Він віддає HTTP 200, коли застосунок
 готовий приймати трафік, і HTTP 503, коли не готовий. Тоді Service не надсилає на pod
 запити, але контейнер не перезапускається.
+
+## Day 5: Helm and Terraform state
+
+1. What is a Helm release and where does Helm store its history (Task 4, Step 1)?
+    A. Helm release - встановлений екземпляр chart, який має своє ім'я, namespace, values та history.
+    Release визначає пара (namespace, name), тому один chart можна встановити кілька разів під різними іменами.
+    Release це як об'єкт, а chart це клас. Кожен install, upgrade або rollback створює новий revision.
+    У кожного revision є свій номер та статус, наприклад: deployed, superseded, failed, pending-upgrade або uninstalled.
+    Зміст revision ніколи не змінюється. Якщо був зроблений upgrade або rollback, тоді попередній revision
+    отримує статус superseded, а новий revision отримує статус deployed.
+    Всі revision зберігаються в Secrets з типом helm.sh/release.v1 в namespace цього release,
+    з іменем sh.helm.release.v1.<name>.v<N>.
+1.1   What does `helm rollback` do, and what does it not undo (Task 4, Step 3)?
+	A. Helm rollback бере з Secret маніфести revision, до якого треба повернутися, та надсилає їх в Kubernetes. Якщо змінився pod template (наприклад, image tag або checksum ConfigMap чи Secret), тоді Kubernetes запускає rolling update та створює нові pods. Після цього Helm додає новий revision з даними старого та з description "Rollback to N". Так `helm history` показує, коли і що змінилось, але не показує, хто це зробив: автора видно в CI log або audit log Kubernetes.
+	Що не змінює rollback: дані в PVC та схему бази даних. Rollback запускає тільки hooks pre-rollback та post-rollback, тому наш Job з post-install,pre-upgrade не запускається і міграції не відкочуються. Код повертається до старої версії, а схема залишається новою. Тому міграції мають бути сумісними назад (expand/contract).
+1.2  Why does the migration hook use `post-install,pre-upgrade` and not `pre-install`?
+	A. post-install потрібен для першого встановлення chart. Міграції потрібні ConfigMap, Secret та PostgreSQL (StatefulSet). З pre-install Job стартує до них і падає з CreateContainerConfigError: configmap "notes-api" not found. З post-install все це вже існує.
+	pre-upgrade стартує до того, як Helm оновить ConfigMap, Secret та Deployment. Порядок helm upgrade:
+		1. Helm рендерить всі templates з нових values (в пам'яті, кластер ще не змінився).
+		2. Helm видаляє старий Job (before-hook-creation) та створює новий Job з НОВИМ image, і чекає на його успіх.
+		3. Поки йде міграція, старі pods API далі обслуговують трафік, вже з новою схемою.
+		4. Після успіху Job Helm оновлює ConfigMap, Secret, Deployment. Deployment створює нові pods (rolling update).
+		5. --wait чекає readiness нових pods, потім Helm записує новий revision.
+	Якщо міграція впала, upgrade зупиняється, Deployment не змінюється, старі pods працюють далі. Чому не post-upgrade: нові pods стартували б до міграції і читали б колонку, якої ще немає.
+	Hook Job бачить СТАРІ ConfigMap та Secret, бо Helm оновлює їх тільки після hook. Тому є два варіанти, якщо міграції потрібні нові значення: якщо дані не секретні, тоді їх можна додати прямо в маніфест Job, а якщо ви міняєте секретні дані, тоді краще йти через два deploy: перший оновлює Secret, а другий запускає міграцію.
+
+2. What is Terraform state and why must it not be in Git?
+	A. Terraform state це JSON файл, який зіставляє кожен ресурс у коді з реальним об'єктом хмарного провайдера (наприклад, ID bucket в AWS). Terraform plan порівнює код зі state та оновлює дані про реальні об'єкти (refresh). Якщо ресурс є в коді, але немає в state, тоді plan пропонує його створити, навіть якщо в AWS він вже існує. Причини, чому terraform state не можна тримати в Git:
+		- state містить секрети відкритим текстом (наприклад, паролі RDS). Позначка sensitive в коді не шифрує state.
+		- state має бути доступним одразу після зміни. Якщо state знаходиться в Git, тоді колега може змінити ресурси, але не зробити git push, і тоді мій Terraform не побачить їх і спробує створити їх знову.
+		- Git не може заблокувати одночасне виконання terraform apply.
+2.1   How does locking protect it (Task 5, Step 6)? How does `use_lockfile` differ from DynamoDB?
+	A. В Terraform 1.10+ додали use_lockfile, який замінює окрему таблицю в DynamoDB. Коли процес terraform plan або apply запущений, Terraform створює об'єкт <key>.tflock (наприклад, terraform.tfstate.tflock) поруч зі state в S3 запитом PutObject з заголовком `If-None-Match: *`. S3 гарантує, що тільки один процес створить цей об'єкт. Інший процес отримає HTTP 412 Precondition Failed та помилку "Error acquiring the state lock". Після завершення Terraform видаляє .tflock.
+	Різниця з DynamoDB:
+		- не потрібна окрема таблиця
+		- не потрібні окремі IAM permissions для DynamoDB, достатньо доступу до S3
+		- менше ресурсів, які треба створити в bootstrap
+	Якщо процес зупинився аварійно, .tflock залишиться в bucket. Тоді треба переконатися, що процес справді зупинився, і виконати terraform force-unlock <Lock ID> (ID з блоку Lock Info в тексті помилки). Після цього треба виконати terraform plan, бо apply міг створити ресурс і не записати його в state.
+2.2   Why does `bootstrap/` keep its own state locally?
+	A. bootstrap/ створює bucket, де будуть зберігатися state інших модулів, але щоб зберегти state, треба вже мати місце для нього (chicken-and-egg). Тому state bootstrap зберігається локально в файлі terraform.tfstate, і він не має попасти в Git (*.tfstate є в .gitignore). Ризик: файл живе тільки на моєму ноутбуці. Якщо я його втрачу, bucket залишиться, але Terraform про нього "забуде", і тоді треба буде виконати terraform import. Пізніше цей файл можна перенести в S3, якщо треба, щоб CI змінював bootstrap.

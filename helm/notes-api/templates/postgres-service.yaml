@@ -1,10 +1,12 @@
 # Headless Service (clusterIP: None): gives the StatefulSet pod a stable DNS name
 # postgres-0.postgres.notes.svc.cluster.local. The app connects to "postgres".
+{{- if .Values.postgres.enabled }}
 apiVersion: v1
 kind: Service
 metadata:
   name: postgres
-  namespace: notes
+  labels: 
+    {{- include "notes-api.labels" . | nindent 4 }}
 spec:
   clusterIP: None
   selector:
@@ -13,3 +15,4 @@ spec:
     - name: postgres
       port: 5432
       targetPort: 5432
+{{- end }}

@@ -80,3 +80,46 @@ jobs:
           tags: notes-api:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
+  chart:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: azure/setup-helm@v5
+        with:
+          version: v4.3.0
+
+      # Dummy secrets: the chart fails without them, and CI has no real values.
+      - name: Lint chart
+        run: >-
+          helm lint --strict helm/notes-api -f helm/notes-api/values-local.yaml
+          --set-string secret.appKey=ci,secret.dbPassword=ci
+
+      # helm lint ignores "required". Only a real render catches a missing value.
+      - name: Render with local values
+        run: >-
+          helm template notes-api helm/notes-api -f helm/notes-api/values-local.yaml
+          --set-string secret.appKey=ci,secret.dbPassword=ci
+
+      - name: Render without PostgreSQL and Secret (EKS mode)
+        run: >-
+          helm template notes-api helm/notes-api
+          --set image.tag=ci,ingress.host=example.test,secret.create=false
+
+  terraform:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: 1.15.9
+
+      - name: Format
+        run: terraform fmt -check -recursive terraform
+
+      # -backend=false: CI has no AWS access and does not need it for validate.
+      - name: Validate bootstrap
+        run: |
+          terraform -chdir=terraform/bootstrap init -backend=false -input=false
+          terraform -chdir=terraform/bootstrap validate

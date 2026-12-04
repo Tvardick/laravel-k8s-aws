@@ -1,0 +1,52 @@
+# Defaults for every environment. values-local.yaml overrides them for kind.
+image:
+  repository: notes-api
+  # Required: every environment sets its own tag.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+ingress:
+  className: traefik
+  host: ""
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    memory: 256Mi
+
+hpa:
+  minReplicas: 2
+  maxReplicas: 5
+  targetCPUUtilization: 70
+
+# Non-secret settings for the ConfigMap.
+config:
+  APP_ENV: production
+  APP_DEBUG: "false"
+  LOG_CHANNEL: stderr
+  SESSION_DRIVER: array
+  CACHE_STORE: array
+  QUEUE_CONNECTION: sync
+
+db:
+  host: postgres
+  port: "5432"
+  name: notes
+  username: notes
+
+# In-cluster PostgreSQL. Off by default: EKS uses RDS.
+postgres:
+  enabled: false
+  image: postgres:17-alpine
+  storage: 1Gi
+
+secret:
+  # true: the chart creates the Secret from the two values below.
+  # false: the Secret must already exist in the namespace.
+  create: true
+  name: notes-secrets
+  # Never put real values here. Pass them with --set-string.
+  appKey: ""
+  dbPassword: ""

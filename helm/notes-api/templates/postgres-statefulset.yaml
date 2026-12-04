@@ -2,7 +2,8 @@ apiVersion: apps/v1
 kind: StatefulSet
 metadata:
   name: postgres
-  namespace: notes
+  labels:
+    {{- include "notes-api.labels" . | nindent 4 }}
 spec:
   serviceName: postgres
   replicas: 1
@@ -16,31 +17,31 @@ spec:
     spec:
       containers:
         - name: postgres
-          image: postgres:17-alpine
+          image: {{ .Values.postgres.image }}
           ports:
             - name: postgres
               containerPort: 5432
           env:
             - name: POSTGRES_DB
-              value: notes
+              value: {{ .Values.db.name | quote }}
             - name: POSTGRES_USER
-              value: notes
+              value: {{ .Values.db.username | quote }}
             - name: POSTGRES_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: notes-secrets
+                  name: {{ .Values.secret.name }}
                   key: DB_PASSWORD
             # Subdirectory: initdb refuses a mount point that is not empty (lost+found).
             - name: PGDATA
               value: /var/lib/postgresql/data/pgdata
           readinessProbe:
             exec:
-              command: ["pg_isready", "-U", "notes", "-d", "notes"]
+              command: ["pg_isready", "-U", {{ .Values.db.username | quote }}, "-d", {{ .Values.db.name | quote }}]
             periodSeconds: 5
           volumeMounts:
             - name: data
               mountPath: /var/lib/postgresql/data
-  # One PVC per pod (data-postgres-0). It survives pod deletion and StatefulSet deletion.
+# One PVC per pod (data-postgres-0). helm uninstall does not delete it.
   volumeClaimTemplates:
     - metadata:
         name: data
@@ -48,4 +49,4 @@ spec:
         accessModes: ["ReadWriteOnce"]
         resources:
           requests:
-            storage: 1Gi
+            storage: {{ .Values.postgres.storage }}

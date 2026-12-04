@@ -11,5 +11,7 @@
 kubeconfig*
 
 # OS/editor
+# Obsidian: personal vault settings and window state.
+.obsidian/
 .DS_Store
 *.swp
